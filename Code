@@ -1,0 +1,162 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from thefuzz import process
+import wbgapi as wb
+import warnings
+
+warnings.filterwarnings('ignore')
+
+class GlobalCovidPipeline:
+    def __init__(self):
+        # Using OWID as our "source of truth" for country names and dates
+        self.owid_url = "https://covid.ourworldindata.org/data/owid-covid-data.csv"
+        self.mobility_url = "https://www.gstatic.com/covid19/mobility/Global_Mobility_Report.csv"
+        
+    def load_covid_data(self):
+        print("Loading OWID COVID data...")
+        df = pd.read_csv(self.owid_url, usecols=['location', 'date', 'new_cases_smoothed_per_million', 'population'])
+        df['date'] = pd.to_datetime(df['date'])
+        df = df.rename(columns={'location': 'country'})
+        # Filter out aggregate regions (like 'World', 'Europe')
+        self.covid_df = df[~df['country'].isin(['World', 'High income', 'Upper middle income', 'Europe', 'Asia'])]
+        self.reference_countries = self.covid_df['country'].unique()
+        return self.covid_df
+
+    def load_mobility_data(self):
+        print("Loading Google Mobility data...")
+        # Note: Google stopped updating this in 2022, but the historical data remains structural gold.
+        cols = ['country_region', 'date', 'retail_and_recreation_percent_change_from_baseline']
+        df = pd.read_csv(self.mobility_url, usecols=cols, low_memory=False)
+        df['date'] = pd.to_datetime(df['date'])
+        df = df.rename(columns={
+            'country_region': 'country',
+            'retail_and_recreation_percent_change_from_baseline': 'mobility_retail'
+        })
+        self.mobility_df = df.dropna(subset=['country'])
+        return self.mobility_df
+
+    def load_world_bank_data(self):
+        print("Loading World Bank indicators (GDP per capita & Hospital Beds)...")
+        # SP.POP.TOTL (Population), NY.GDP.PCAP.CD (GDP per capita), SH.MED.BEDS.ZS (Hospital beds)
+        indicators = {'NY.GDP.PCAP.CD': 'gdp_per_capita', 'SH.MED.BEDS.ZS': 'hospital_beds_per_1k'}
+        
+        # Fetching most recent data prior to/during COVID (2019-2020)
+        wb_data = wb.data.DataFrame(indicators.keys(), time=range(2019, 2021), labels=True)
+        wb_data = wb_data.reset_index()
+        
+        # Melt to get a single value per country (taking the mean of 2019-2020 to handle missingness)
+        wb_data['gdp_per_capita'] = wb_data[['NY.GDP.PCAP.CD2019', 'NY.GDP.PCAP.CD2020']].mean(axis=1)
+        wb_data['hospital_beds_per_1k'] = wb_data[['SH.MED.BEDS.ZS2019', 'SH.MED.BEDS.ZS2020']].mean(axis=1)
+        
+        self.wb_df = wb_data[['Country', 'gdp_per_capita', 'hospital_beds_per_1k']].rename(columns={'Country': 'country'})
+        return self.wb_df
+
+    def fuzzy_match_countries(self, source_countries, threshold=85):
+        """Matches messy country names to the OWID standard list."""
+        mapping = {}
+        for country in source_countries:
+            # extractOne returns a tuple: (Best Match String, Score)
+            match, score = process.extractOne(str(country), self.reference_countries)
+            if score >= threshold:
+                mapping[country] = match
+            else:
+                mapping[country] = np.nan # Drop if confidence is too low
+        return mapping
+
+    def resolve_and_merge(self):
+        print("Fuzzy matching and mapping country names...")
+        
+        # Map Mobility Data
+        mob_countries = self.mobility_df['country'].unique()
+        mob_mapping = self.fuzzy_match_countries(mob_countries)
+        self.mobility_df['country'] = self.mobility_df['country'].map(mob_mapping)
+        self.mobility_df = self.mobility_df.dropna(subset=['country'])
+        
+        # Map World Bank Data
+        wb_countries = self.wb_df['country'].unique()
+        wb_mapping = self.fuzzy_match_countries(wb_countries)
+        self.wb_df['country'] = self.wb_df['country'].map(wb_mapping)
+        self.wb_df = self.wb_df.dropna(subset=['country'])
+
+        print("Merging datasets...")
+        # 1. Merge COVID and Mobility on Country + Date
+        merged = pd.merge(self.covid_df, self.mobility_df, on=['country', 'date'], how='left')
+        
+        # 2. Merge World Bank data on Country (broadcasting static values across all dates)
+        merged = pd.merge(merged, self.wb_df, on='country', how='left')
+        
+        self.raw_merged = merged
+        return merged
+
+    def handle_missingness_and_resample(self):
+        print("Interpolating missing values and aligning time series...")
+        df = self.raw_merged.copy()
+        
+        # Set multi-index for grouped time-series operations
+        df = df.set_index(['country', 'date']).sort_index()
+        
+        def process_group(group):
+            # Resample to strict Daily frequency to fix any temporal gaps
+            group = group.reset_index('country', drop=True).resample('D').asfreq()
+            
+            # 1. Interpolate time-series features linearly (limit to 14 days to avoid making up too much data)
+            group['mobility_retail'] = group['mobility_retail'].interpolate(method='time', limit=14)
+            group['new_cases_smoothed_per_million'] = group['new_cases_smoothed_per_million'].interpolate(method='time', limit=14)
+            
+            # 2. Forward/Backward fill static features (Population, GDP, Beds)
+            static_cols = ['population', 'gdp_per_capita', 'hospital_beds_per_1k']
+            group[static_cols] = group[static_cols].ffill().bfill()
+            
+            return group
+
+        # Apply the resampling and interpolation per country
+        clean_df = df.groupby('country').apply(process_group)
+        clean_df = clean_df.reset_index()
+        
+        self.final_df = clean_df.dropna(subset=['new_cases_smoothed_per_million']) # Keep only rows where we have case data
+        return self.final_df
+
+    def run_pipeline(self):
+        self.load_covid_data()
+        self.load_mobility_data()
+        self.load_world_bank_data()
+        self.resolve_and_merge()
+        return self.handle_missingness_and_resample()
+
+    def plot_eda(self, target_country="United States"):
+        """Plots the correlation between retail mobility drops and COVID surges."""
+        print(f"Generating EDA for {target_country}...")
+        df_plot = self.final_df[self.final_df['country'] == target_country].set_index('date')
+        
+        # Calculate a 14-day lagged correlation (mobility drops usually precede/coincide with case surges)
+        # We shift cases backward (or mobility forward) to see if mobility predicts cases
+        df_plot['cases_shifted_14d'] = df_plot['new_cases_smoothed_per_million'].shift(-14)
+        corr = df_plot['mobility_retail'].corr(df_plot['cases_shifted_14d'])
+        
+        fig, ax1 = plt.subplots(figsize=(14, 6))
+
+        color = 'tab:red'
+        ax1.set_xlabel('Date')
+        ax1.set_ylabel('New Cases per Million (Smoothed)', color=color)
+        ax1.plot(df_plot.index, df_plot['new_cases_smoothed_per_million'], color=color, alpha=0.8, linewidth=2)
+        ax1.tick_params(axis='y', labelcolor=color)
+
+        ax2 = ax1.twinx()  
+        color = 'tab:blue'
+        ax2.set_ylabel('Retail & Recreation Mobility (% change)', color=color)
+        # Invert the mobility axis: downwards means less mobility (stricter lockdowns)
+        ax2.plot(df_plot.index, df_plot['mobility_retail'], color=color, alpha=0.5, linewidth=2)
+        ax2.tick_params(axis='y', labelcolor=color)
+        ax2.axhline(0, color='grey', linestyle='--')
+
+        plt.title(f"COVID Cases vs. Mobility Decline in {target_country}\n(14-Day Lagged Correlation: {corr:.2f})", fontsize=14)
+        fig.tight_layout()  
+        plt.show()
+
+# --- Execution ---
+if __name__ == "__main__":
+    pipeline = GlobalCovidPipeline()
+    final_data = pipeline.run_pipeline()
+    pipeline.plot_eda(target_country="United Kingdom")
